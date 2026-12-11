@@ -98,17 +98,10 @@ See [Compressed Linear usage](https://entropackdoc.readthedocs.io/en/latest/Usag
 ### Pre-quantized models
 
 We provide pre-quantized weight packages produced by EntroPack for representative diffusion models on
-[ModelScope](https://www.modelscope.cn/models/DiffSynth-Studio/EntroPackPreQuants).
-These packages can be loaded using the quantization features of [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio):
+[ModelScope](https://www.modelscope.cn/collections/DiffSynth-Studio/EntroPack-Quantized-Models) and
+[Hugging Face](https://huggingface.co/collections/DiffSynth-Studio/entropack-quantized-models).
 
-- **Z-Image-Turbo**: DiT and text encoder.
-- **Qwen-Image-2.1**: DiT and text encoder.
-- **MiniMax-H3**: two DiTs, FL2VA and Ref2VA, sharing the text encoder and video VAE.
-
-Each model provides DiT and text-encoder packages at **4/5/6/7/8 bpp**, plus:
-
-- **FP8@5** (`dit_fp8_5bpp`): FP8 W8A8 weight codes compressed to 5 bpp with EntroPack, using FP8 GEMM for inference.
-- **Extreme mixed-bit**: bitrate allocation based on layer sensitivity, reaching **2.3 bpp** for Z-Image-Turbo and **3.0 bpp** for Qwen-Image-2.1 and MiniMax-H3.
+These packages can be loaded using the quantization features of [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio).
 
 ## Configuration
 

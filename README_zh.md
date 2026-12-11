@@ -91,17 +91,11 @@ print(output.shape, f"{layer.compressed_bits:.2f} bits per weight")
 
 ### 预量化模型
 
-我们在 [ModelScope](https://www.modelscope.cn/models/DiffSynth-Studio/EntroPackPreQuants) 提供由 EntroPack 生成的预量化权重包，
-覆盖以下代表性扩散模型，可通过 [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio) 的量化功能加载使用：
+我们在 [ModelScope](https://www.modelscope.cn/collections/DiffSynth-Studio/EntroPack-Quantized-Models) 和
+[Hugging Face](https://huggingface.co/collections/DiffSynth-Studio/entropack-quantized-models) 提供由 EntroPack 生成的预量化权重包，
+覆盖多种代表性扩散模型。
 
-- **Z-Image-Turbo**：DiT 与文本编码器。
-- **Qwen-Image-2.1**：DiT 与文本编码器。
-- **MiniMax-H3**：FL2VA 和 Ref2VA 两套 DiT，共享文本编码器与视频 VAE。
-
-各模型的 DiT 和文本编码器均提供 **4/5/6/7/8 bpp** 版本，另有两类特殊权重包：
-
-- **FP8@5**（`dit_fp8_5bpp`）：将 FP8 W8A8 量化后的权重码值经 EntroPack 压缩至 5 bpp，推理使用 FP8 GEMM。
-- **极限混合码率**：按层敏感度分配码率，Z-Image-Turbo 达到 **2.3 bpp**，Qwen-Image-2.1 和 MiniMax-H3 达到 **3.0 bpp**。
+这些权重包可通过 [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio) 的量化功能加载使用。
 
 ## Config：压缩配置
 
