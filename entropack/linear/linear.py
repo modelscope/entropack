@@ -9,7 +9,7 @@ from ..compression import CompressedTensor, compress, decompress
 from ..registry import default_config as _default_config, get_scheme, name_for_config, require_dtype
 from ..schemes import EntroPackLossyConfig, RawConfig
 from .convrot import build_convrot_matrix, choose_convrot_group, rotate_activation, rotate_weight
-from .utils import capability_of, load_quant_kernels, pad, round_up
+from .utils import capability_of, load_quant_kernels, pad, resolve_device, round_up
 
 _EPS = torch.finfo(torch.float32).eps
 _BACKEND = "cuda"
@@ -123,7 +123,10 @@ class CompressedLinear(torch.nn.Linear):
         return self.weight
 
     def _reconstruct(self, device: str | torch.device | None = None) -> torch.Tensor:
-        return decompress(self._container().to(device=device), self._decode_config)
+        container = self._container()
+        if device is not None and container.device != resolve_device(device):
+            container = container.to(device=device)
+        return decompress(container, self._decode_config)
 
     def dequantize(self, device: str | torch.device | None = None) -> torch.Tensor:
         """Reconstruct the dense weight on ``device``, defaulting to the weight's device."""
@@ -307,7 +310,10 @@ class QuantizedLinear(CompressedLinear):
 
     def codes(self, device: str | torch.device | None = None) -> torch.Tensor:
         """Decode the weight codes in ``code_dtype`` for low-precision matrix multiplication."""
-        return decompress(self._container().to(device=device, dtype=self.code_dtype), self._decode_config)
+        container = self._container()
+        if device is not None and container.device != resolve_device(device):
+            container = container.to(device=device)
+        return decompress(container, self._decode_config).to(self.code_dtype)
 
     def _scale(self, device: torch.device) -> torch.Tensor:
         return self.weight_quant_scale.to(device=device, dtype=self.state_buffer_dtypes["weight_quant_scale"])

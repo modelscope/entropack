@@ -72,5 +72,6 @@ def decompress(compressed: CompressedTensor, config: CompressionConfig) -> torch
         A tensor with the container's shape and dtype, on the device holding its buffers.
     """
     validate_config(config)
-    restored = compressed.scheme.decode(compressed.buffers, shape=compressed.shape, dtype=compressed.encoded_dtype, config=config)
+    scheme = get_scheme(compressed.compress_method)
+    restored = scheme.decode(compressed.buffers, shape=compressed.shape, dtype=compressed.encoded_dtype, config=config)
     return restored.to(compressed.dtype)

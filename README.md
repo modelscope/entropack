@@ -18,6 +18,7 @@ in their original shape and dtype.
   such as FP32, BF16, FP16, FP8, and INT8.
 - **Easy to use.** Compress and restore tensors through a common API, and save
   them with `state_dict`. Compressed linear layers provide an integration for model weights.
+- **torch.compile compatible.** Compressed linear layers work with torch.compile.
 
 ## Installation
 
