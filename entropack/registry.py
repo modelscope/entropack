@@ -1,9 +1,12 @@
+import logging
 import threading
 from typing import Any
 
 import torch
 
 from .backends import BACKENDS, Backend
+
+logger = logging.getLogger("entropack.registry")
 
 _backends: dict[str, Backend] = {backend.name: backend for backend in BACKENDS}
 _schemes: dict[str, Any] = {}
@@ -100,12 +103,14 @@ def select(scheme, tensor: torch.Tensor | None = None, backend: str | None = Non
         rejected = _rejection(backend, scheme, dtype)
         if rejected is not None:
             raise DispatchError(scheme.name, {backend: rejected})
+        logger.debug("Backend %s selected for %s", backend, scheme.name)
         return backend
 
     failures: dict[str, str] = {}
     for spec in _ordered():
         rejected = _rejection(spec.name, scheme, dtype)
         if rejected is None:
+            logger.debug("Backend %s selected for %s", spec.name, scheme.name)
             return spec.name
         failures[spec.name] = rejected
     raise DispatchError(scheme.name, failures)

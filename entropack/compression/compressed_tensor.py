@@ -34,23 +34,7 @@ def _aligned(size: int) -> int:
     return -(-size // _ALIGN) * _ALIGN
 
 
-def _contiguous_strides(shape) -> tuple[int, ...]:
-    """Row-major strides of the logical dense layout: stride[i] = prod(shape[i+1:]).
-
-    Wrapper subclasses must declare strides explicitly: _make_wrapper_subclass leaves
-    them uninitialized, and the per-instance garbage values break dynamo metadata guards.
-    The values describe the decompressed tensor, which is always contiguous; the packed
-    byte layout is described by the header metadata instead.
-    """
-    strides, acc = [], 1
-    for size in reversed(tuple(shape)):
-        strides.append(acc)
-        acc *= size
-    return tuple(reversed(strides))
-
-
 def _metadata(header: dict, buffers: Mapping[str, torch.Tensor], shape, encoded_dtype: torch.dtype) -> dict:
-    """Assemble the JSON header fields: scheme, encoded dtype, logical shape, and buffer layout."""
     return {
         "compress_method": header["compress_method"],
         "dtype": _dtype_name(encoded_dtype),
@@ -62,24 +46,7 @@ def _metadata(header: dict, buffers: Mapping[str, torch.Tensor], shape, encoded_
     }
 
 
-def _metadata_equal(orig: dict, new: dict) -> bool:
-    """Structural equivalence contract for the metadata dict: scheme identity, buffer layout
-    structure, and rank must match; per-weight dimension values are left to tensor guards.
-    Value equality would reject every other weight instance under regional compilation.
-    """
-    return (
-        orig.keys() == new.keys()
-        and all(
-            orig[k] == new[k]
-            for k in ("compress_method", "dtype", "buffer_names", "buffer_dtypes", "header")
-        )
-        and len(orig["shape"]) == len(new["shape"])
-        and all(len(a) == len(b) for a, b in zip(orig["buffer_shapes"], new["buffer_shapes"]))
-    )
-
-
 def _pack(metadata: dict, buffers: Mapping[str, torch.Tensor]) -> torch.Tensor:
-    """Serialize into the packed uint8 container: 8-byte length prefix, JSON header, then 16-byte aligned buffers."""
     device = next(iter(buffers.values())).device
     raw = json.dumps(metadata, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     slots, offset = [], _aligned(_LENGTH_PREFIX_BYTES + len(raw))
@@ -178,12 +145,7 @@ class CompressedTensor(torch.Tensor):
     @staticmethod
     def __new__(cls, header, buffers, shape, dtype, *, encoded_dtype=None):
         device = next(iter(buffers.values())).device
-        # No dense storage exists yet; declare the logical decompressed layout explicitly.
-        strides = _contiguous_strides(shape)
-        return torch.Tensor._make_wrapper_subclass(
-            cls, tuple(shape), dtype=dtype, device=device, requires_grad=False,
-            strides=strides, storage_offset=0,
-        )
+        return torch.Tensor._make_wrapper_subclass(cls, tuple(shape), dtype=dtype, device=device, requires_grad=False)
 
     def __init__(self, header, buffers, shape, dtype, *, encoded_dtype=None):
         self.encoded_dtype = dtype if encoded_dtype is None else encoded_dtype
@@ -191,38 +153,43 @@ class CompressedTensor(torch.Tensor):
 
     def _adopt(self, quant_state: torch.Tensor) -> None:
         metadata, offset = _parse_quant_state(quant_state)
-        self._attach(quant_state, metadata, offset)
-        self.validate()
-
-    def _attach(self, quant_state: torch.Tensor, metadata: dict, offset: int) -> None:
-        self._metadata = metadata
-        self._offset = offset
         self.entropack_quant_state = quant_state
         self.header = metadata["header"]
         self.encoded_dtype = _parse_dtype(metadata["dtype"])
-        self.buffers = _views(quant_state, metadata, offset)
+        self._layout = (metadata, offset)
+        self._buffer_views = None
+        self.validate()
+
+    @property
+    def buffers(self) -> dict[str, torch.Tensor]:
+        """Views into the packed storage holding the stored components and codec metadata."""
+        # Sliced on first use, then held: a trace-time reconstruction must not constrain the packed
+        # length, and Dynamo needs the same tensor objects on every access.
+        if self._buffer_views is None:
+            self._buffer_views = _views(self.entropack_quant_state, *self._layout)
+        return self._buffer_views
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(shape={tuple(self.shape)}, dtype={self.dtype}, device={self.device}, scheme={self.compress_method!r})"
 
     def __tensor_flatten__(self):
-        return ["entropack_quant_state"], (self._metadata, self._offset, self.dtype)
-
-    @classmethod
-    def __metadata_guard__(cls, orig_metadata, new_metadata):
-        orig_meta, orig_offset, orig_dtype = orig_metadata
-        new_meta, new_offset, new_dtype = new_metadata
-        return orig_dtype == new_dtype and orig_offset == new_offset and _metadata_equal(orig_meta, new_meta)
+        # Only facts shared by every weight of the same scheme and shape: the encoded payload sizes
+        # differ per weight and would make the metadata guard recompile for each one.
+        return ["entropack_quant_state"], (self.header, self.encoded_dtype, self.dtype)
 
     @classmethod
     def __tensor_unflatten__(cls, inner_tensors, metadata, outer_size, outer_stride):
-        meta, offset, dtype = metadata
+        # The header is already parsed in the flatten context: re-reading it here would sync on the
+        # length prefix and make the reconstruction data-dependent.
         quant_state = inner_tensors["entropack_quant_state"]
+        header, encoded_dtype, dtype = metadata
         result = torch.Tensor._make_wrapper_subclass(
-            cls, tuple(outer_size), dtype=dtype, device=quant_state.device, requires_grad=False,
-            strides=_contiguous_strides(outer_size), storage_offset=0,
+            cls, outer_size, strides=outer_stride, dtype=dtype,
+            device=quant_state.device, requires_grad=False,
         )
-        result._attach(quant_state, meta, offset)
+        result.entropack_quant_state = quant_state
+        result.header = header
+        result.encoded_dtype = encoded_dtype
         return result
 
     def __getstate__(self):
@@ -238,7 +205,6 @@ class CompressedTensor(torch.Tensor):
         result = torch.Tensor._make_wrapper_subclass(
             cls, tuple(metadata["shape"]), dtype=_parse_dtype(metadata["dtype"]),
             device=quant_state.device, requires_grad=False,
-            strides=_contiguous_strides(metadata["shape"]), storage_offset=0,
         )
         result._adopt(quant_state)
         return result
@@ -248,9 +214,8 @@ class CompressedTensor(torch.Tensor):
         result = torch.Tensor._make_wrapper_subclass(
             type(self), tuple(self.shape), dtype=self.dtype if dtype is None else dtype,
             device=entropack_quant_state.device, requires_grad=False,
-            strides=_contiguous_strides(self.shape), storage_offset=0,
         )
-        result._attach(entropack_quant_state, self._metadata, self._offset)
+        result._adopt(entropack_quant_state)
         return result
 
     def to(self, *args, copy: bool = False, **kwargs) -> "CompressedTensor":
@@ -342,7 +307,8 @@ class CompressedTensor(torch.Tensor):
         """Bytes the quant_state occupies, less the header when ``include_header`` is false."""
         if include_header:
             return self.entropack_quant_state.numel()
-        return self.entropack_quant_state.numel() - self._offset
+        header_len = int(self.entropack_quant_state[:_LENGTH_PREFIX_BYTES].view(torch.uint64).item())
+        return self.entropack_quant_state.numel() - _aligned(_LENGTH_PREFIX_BYTES + header_len)
 
     def state_dict(self, leaf: str | None = None) -> dict[str, torch.Tensor]:
         """The container as a one-tensor dictionary, under the leaf the caller names."""
