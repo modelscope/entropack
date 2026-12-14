@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import cupy
@@ -119,7 +120,7 @@ def encode(
     )
 
 
-def decode(buffers: TileBuffers, *, dtype: torch.dtype, threads_per_block: int | None) -> torch.Tensor:
+def _decode_impl(buffers: TileBuffers, *, dtype: torch.dtype, threads_per_block: int | None) -> torch.Tensor:
     payload, offsets, states = buffers.payload, buffers.offsets, buffers.states
     decode_tables, lane_modes, layout = buffers.decode_tables, buffers.lane_modes, buffers.layout
     tile_elements, probability_bits, num_lanes, num_elements = parse_layout_cached(layout)
@@ -168,3 +169,25 @@ def decode(buffers: TileBuffers, *, dtype: torch.dtype, threads_per_block: int |
 
     launch_decode(_device_caps.resolve_threads(caps, threads_per_block, BLOCK_SIZE))
     return output.view(dtype)
+
+
+@torch.library.custom_op("entropack::tile_ans_decode", mutates_args=())
+def _decode_op(
+    payload: torch.Tensor, offsets: torch.Tensor, states: torch.Tensor, decode_tables: torch.Tensor,
+    lane_modes: torch.Tensor, layout: torch.Tensor,
+    num_elements: int, dtype: torch.dtype, threads_per_block: int | None,
+) -> torch.Tensor:
+    buffers = TileBuffers(payload, offsets, states, decode_tables, lane_modes, layout)
+    return _decode_impl(buffers, dtype=dtype, threads_per_block=threads_per_block)
+
+
+@_decode_op.register_fake
+def _(payload, offsets, states, decode_tables, lane_modes, layout, num_elements, dtype, threads_per_block):
+    return torch.empty(num_elements * dtype.itemsize, dtype=torch.uint8, device=payload.device).view(dtype)
+
+
+def decode(buffers: TileBuffers, *, dtype: torch.dtype, threads_per_block: int | None, shape) -> torch.Tensor:
+    return _decode_op(
+        buffers.payload, buffers.offsets, buffers.states, buffers.decode_tables, buffers.lane_modes, buffers.layout,
+        math.prod(shape), dtype, threads_per_block,
+    )

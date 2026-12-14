@@ -778,7 +778,7 @@ def _decode_launch(plan, buffers: LatticeBuffers, output, rows, cols, l2_prefetc
     return kernel_name, shared, args
 
 
-def decode(buffers: LatticeBuffers, *, shape, dtype, threads_per_block, l2_prefetch):
+def _decode_impl(buffers: LatticeBuffers, *, shape, dtype, threads_per_block, l2_prefetch, output):
     layout = buffers.layout
     info = decode_geometry(buffers._asdict(), shape)
     rows, cols = info["rows"], info["cols"]
@@ -789,9 +789,6 @@ def decode(buffers: LatticeBuffers, *, shape, dtype, threads_per_block, l2_prefe
     caps = _device_caps.caps(device_index)
     threads = _device_caps.resolve_threads(caps, threads_per_block, BLOCK_SIZE)
     plan = _decode_plan(layout, buffers.stream_meta, buffers.freq_tables, info, caps, threads)
-    scratch = dtype in _SCRATCH_DTYPES
-    out_dtype = torch.float32 if scratch else dtype
-    output = torch.empty((rows, cols), dtype=out_dtype, device=payload.device)
     torch_stream = torch.cuda.current_stream(payload.device)
 
     kernel_name, shared, args = _decode_launch(plan, buffers, output, rows, cols, l2_prefetch)
@@ -800,6 +797,31 @@ def decode(buffers: LatticeBuffers, *, shape, dtype, threads_per_block, l2_prefe
         kernel = _kernel(device_index, prob_bits, kernel_name)
         _ensure_dynamic_shared(kernel, shared)
         kernel((launch_blocks,), (threads,), args, shared_mem=shared)
-    if scratch:
-        output = snap_to_container(output, dtype)
-    return output
+
+
+# Output is caller-allocated: an op-internal allocation is invisible to inductor memory planning and CUDA graph capture.
+@torch.library.custom_op("entropack::lattice_rans_decode", mutates_args=("output",))
+def _decode_op(
+    payload: torch.Tensor, offsets: torch.Tensor, states: torch.Tensor, stream_meta: torch.Tensor,
+    freq_tables: torch.Tensor, scales: torch.Tensor, layout: torch.Tensor,
+    shape: list[int], dtype: torch.dtype, threads_per_block: int | None, l2_prefetch: bool,
+    output: torch.Tensor,
+) -> None:
+    buffers = LatticeBuffers(payload, offsets, states, stream_meta, freq_tables, scales, layout)
+    _decode_impl(buffers, shape=tuple(shape), dtype=dtype, threads_per_block=threads_per_block, l2_prefetch=l2_prefetch, output=output)
+
+
+@_decode_op.register_fake
+def _(payload, offsets, states, stream_meta, freq_tables, scales, layout, shape, dtype, threads_per_block, l2_prefetch, output):
+    return None
+
+
+def decode(buffers: LatticeBuffers, *, shape, dtype, threads_per_block, l2_prefetch):
+    cols = (shape[1] + LATTICE_DIM - 1) // LATTICE_DIM * LATTICE_DIM
+    scratch = dtype in _SCRATCH_DTYPES
+    output = torch.empty((shape[0], cols), dtype=torch.float32 if scratch else dtype, device=buffers.payload.device)
+    _decode_op(
+        buffers.payload, buffers.offsets, buffers.states, buffers.stream_meta, buffers.freq_tables,
+        buffers.scales, buffers.layout, list(shape), dtype, threads_per_block, l2_prefetch, output,
+    )
+    return snap_to_container(output, dtype) if scratch else output
