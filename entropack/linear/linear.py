@@ -8,8 +8,9 @@ from torch.nn import functional as F
 from ..compression import CompressedTensor, compress, decompress
 from ..registry import default_config as _default_config, get_scheme, name_for_config, require_dtype
 from ..schemes import EntroPackLossyConfig, RawConfig
+from ..schemes.config import validate_config
+from . import ops
 from .convrot import build_convrot_matrix, choose_convrot_group, rotate_activation, rotate_weight
-from .ops import decode_config_payload
 from .utils import capability_of, load_quant_kernels, pad, resolve_device, round_up
 
 _EPS = torch.finfo(torch.float32).eps
@@ -46,7 +47,6 @@ class CompressedLinear(torch.nn.Linear):
             self.bias = torch.nn.Parameter(torch.zeros(out_features, dtype=dtype, device=device), requires_grad=False)
         self.config = config
         self._init_dtype = require_dtype(dtype)
-        self._op_config = ""
         self._op_coded = False
         # Same dict, read as a plain attribute: tensors reached through _parameters are pinned to a
         # static size, which would compile one graph per weight instead of one per layer shape.
@@ -105,7 +105,7 @@ class CompressedLinear(torch.nn.Linear):
         """Initialize the layer with compressed ``weight``."""
         self._check_weight_shape(weight.shape)
         self.weight = torch.nn.Parameter(self._compress_tensor(weight.detach()), requires_grad=False)
-        self._refresh_op_config()
+        self._bind_weight()
 
     def _check_weight_shape(self, shape) -> None:
         expected = (self.out_features, self.in_features)
@@ -129,10 +129,12 @@ class CompressedLinear(torch.nn.Linear):
             )
         return self.weight
 
-    def _refresh_op_config(self) -> None:
-        # Serialized outside the trace: the custom op takes the decode settings as a constant string.
-        self._op_config = decode_config_payload(self._decode_config)
+    def _bind_weight(self) -> None:
         self._op_coded = self.weight.compress_method != "raw"
+        validate_config(self._decode_config)
+        self._mark_packed_dynamic()
+
+    def _mark_packed_dynamic(self) -> None:
         # Only entropy-coded lengths vary per weight; raw sizes follow the logical shape, and slicing
         # its buffers constrains the length anyway.
         if self._op_coded:
@@ -180,21 +182,24 @@ class CompressedLinear(torch.nn.Linear):
     def _bias_on(self, device: torch.device) -> torch.Tensor | None:
         return None if self.bias is None else self.bias.to(device)
 
-    def _packed_on(self, device: torch.device) -> torch.Tensor:
-        container = self._packed_params["weight"]
-        if container.device != resolve_device(device):
-            container = container.to(device=device)
-        return container.entropack_quant_state
+    def _decode_codes_op(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        # Read the packed bytes through the alias so the dynamic length hint applies, and move only
+        # the plain byte tensor rather than rebuilding a container inside the graph.
+        blob = self._packed_params["weight"].entropack_quant_state
+        if blob.device != resolve_device(device):
+            blob = blob.to(device=device)
+        config = self.config
+        return ops.decode_codes(
+            blob, dtype, [self.out_features, self.in_features],
+            getattr(config, "threads_per_block", None), getattr(config, "l2_prefetch", True),
+        )
 
     def _decoded_weight(self, device: torch.device) -> torch.Tensor:
         # raw stores the values verbatim, so its decode is a view; entropy-coded schemes decode
         # behind an op that keeps the codec out of the traced graph.
         if not self._op_coded:
             return self.dequantize(device)
-        return torch.ops.entropack.decode_codes(
-            self._packed_on(device), self._op_config, self._init_dtype,
-            [self.out_features, self.in_features],
-        )
+        return self._decode_codes_op(device, self._packed_params["weight"].dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Reconstruct the weight on ``x``'s device and apply the layer to ``x``."""
@@ -221,6 +226,8 @@ class CompressedLinear(torch.nn.Linear):
                     continue
                 moved = fn(buffer)
                 self._buffers[name] = moved if moved.dtype == buffer.dtype else buffer.to(device=moved.device)
+        if isinstance(self.weight, CompressedTensor):
+            self._mark_packed_dynamic()
         return self
 
     def _save_to_state_dict(self, destination: dict, prefix: str, keep_vars: bool) -> None:
@@ -265,7 +272,7 @@ class CompressedLinear(torch.nn.Linear):
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
         self._parameters["weight"] = weight
         if isinstance(weight, CompressedTensor):
-            self._refresh_op_config()
+            self._bind_weight()
 
 
 class _W8A8LinearFunction(torch.autograd.Function):
@@ -292,7 +299,6 @@ class QuantizedLinear(CompressedLinear):
     code_alignment: ClassVar[int]
     min_tokens: ClassVar[int]
     min_capability: ClassVar[tuple[int, int]]
-    _op_flavor: ClassVar[str]
     _convrot_group = None
     state_buffer_names = ("weight_quant_scale",)
     state_buffer_dtypes = {"weight_quant_scale": torch.float32}
@@ -341,17 +347,14 @@ class QuantizedLinear(CompressedLinear):
         codes, scale = self._quantize_rows(source)
         self.weight = torch.nn.Parameter(self._compress_tensor(codes), requires_grad=False)
         self.weight_quant_scale = scale
-        self._refresh_op_config()
+        self._bind_weight()
 
     def _prepare_weight_source(self, weight: torch.Tensor) -> torch.Tensor:
         return weight
 
     def codes(self, device: str | torch.device | None = None) -> torch.Tensor:
         """Decode the weight codes in ``code_dtype`` for low-precision matrix multiplication."""
-        container = self._container()
-        if device is not None and container.device != resolve_device(device):
-            container = container.to(device=device)
-        return decompress(container, self._decode_config).to(self.code_dtype)
+        return self._reconstruct(device).to(self.code_dtype)
 
     def _scale(self, device: torch.device) -> torch.Tensor:
         return self.weight_quant_scale.to(device=device, dtype=self.state_buffer_dtypes["weight_quant_scale"])
@@ -403,18 +406,15 @@ class QuantizedLinear(CompressedLinear):
         self._require_8bit_gemm(x.device)
         if x.requires_grad:
             return _W8A8LinearFunction.apply(x, self)
-        return torch.ops.entropack.w8a8_linear(
+        return ops.w8a8_linear(
             x, self._decoded_codes(x.device), self._scale(x.device), self._bias_on(x.device),
-            self._op_flavor, self._convrot_group or 0,
+            self._convrot_group or 0,
         )
 
     def _decoded_codes(self, device: torch.device) -> torch.Tensor:
         if not self._op_coded:
             return self.codes(device)
-        return torch.ops.entropack.decode_codes(
-            self._packed_on(device), self._op_config, self.code_dtype,
-            [self.out_features, self.in_features],
-        )
+        return self._decode_codes_op(device, self.code_dtype)
 
     def _forward8(self, x: torch.Tensor, codes: torch.Tensor | None = None) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
@@ -465,7 +465,6 @@ class CompressedFP8Linear(QuantizedLinear):
     code_alignment = 16
     min_tokens = 1
     min_capability = (8, 9)
-    _op_flavor = "fp8"
 
     def _gemm(self, activation, codes, activation_scale, weight_scale, out_dtype):
         bias = self._bias_padded(codes.device, weight_scale.shape[0])
@@ -501,7 +500,6 @@ class CompressedINT8Linear(QuantizedLinear):
     code_alignment = 8
     min_tokens = 17
     min_capability = (8, 0)
-    _op_flavor = "int8"
 
     def __init__(
         self, in_features: int, out_features: int, bias: bool = True, *, config=None,

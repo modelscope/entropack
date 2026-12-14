@@ -2,6 +2,7 @@ import copy
 import json
 import math
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -156,18 +157,16 @@ class CompressedTensor(torch.Tensor):
         self.entropack_quant_state = quant_state
         self.header = metadata["header"]
         self.encoded_dtype = _parse_dtype(metadata["dtype"])
-        self._layout = (metadata, offset)
-        self._buffer_views = None
+        self.buffers = _views(quant_state, metadata, offset)
         self.validate()
 
-    @property
+    @cached_property
     def buffers(self) -> dict[str, torch.Tensor]:
         """Views into the packed storage holding the stored components and codec metadata."""
-        # Sliced on first use, then held: a trace-time reconstruction must not constrain the packed
-        # length, and Dynamo needs the same tensor objects on every access.
-        if self._buffer_views is None:
-            self._buffer_views = _views(self.entropack_quant_state, *self._layout)
-        return self._buffer_views
+        # A reconstruction has no parsed layout; reading the header here keeps that off the trace,
+        # while a normally built instance already shadows this with its own views.
+        blob = self.entropack_quant_state
+        return _views(blob, *_parse_quant_state(blob))
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(shape={tuple(self.shape)}, dtype={self.dtype}, device={self.device}, scheme={self.compress_method!r})"
