@@ -26,23 +26,17 @@ def _container(blob):
 
 
 @torch.library.custom_op("entropack::decode_codes", mutates_args=())
-def decode_codes(
-    blob: torch.Tensor, code_dtype: torch.dtype, shape: list[int],
-    threads_per_block: int | None, l2_prefetch: bool,
-) -> torch.Tensor:
+def decode_codes(blob: torch.Tensor, code_dtype: torch.dtype, shape: list[int],
+                 threads_per_block: int | None, l2_prefetch: bool) -> torch.Tensor:
     container = _container(blob)
     scheme = container.scheme
     # Only decode options travel through the graph: encode-only fields would make every rate setting
     # compile its own graph. Custom schemes see just the options they declare.
-    options = {"execution_backend": "cuda"}
+    options = {"execution_backend": "cuda", "threads_per_block": threads_per_block, "l2_prefetch": l2_prefetch}
     declared = {field.name for field in dataclasses.fields(scheme.config_cls)}
-    if "threads_per_block" in declared:
-        options["threads_per_block"] = threads_per_block
-    if "l2_prefetch" in declared:
-        options["l2_prefetch"] = l2_prefetch
     restored = scheme.decode(
         container.buffers, shape=container.shape, dtype=container.encoded_dtype,
-        config=scheme.make_config(options),
+        config=scheme.make_config({name: value for name, value in options.items() if name in declared}),
     )
     return restored.to(code_dtype).contiguous()
 
@@ -61,17 +55,12 @@ def _static_layer(cls, **attrs):
 
 
 @torch.library.custom_op("entropack::w8a8_linear", mutates_args=())
-def w8a8_linear(
-    x: torch.Tensor, codes: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None,
-    convrot_group: int,
-) -> torch.Tensor:
+def w8a8_linear(x: torch.Tensor, codes: torch.Tensor, weight_scale: torch.Tensor,
+                bias: torch.Tensor | None, convrot_group: int) -> torch.Tensor:
     from .linear import CompressedFP8Linear, CompressedINT8Linear
 
-    if codes.dtype is torch.int8:
-        cls = CompressedINT8Linear
-    elif codes.dtype is torch.float8_e4m3fn:
-        cls = CompressedFP8Linear
-    else:
+    cls = {torch.int8: CompressedINT8Linear, torch.float8_e4m3fn: CompressedFP8Linear}.get(codes.dtype)
+    if cls is None:
         raise TypeError(f"w8a8_linear expects int8 or float8_e4m3fn codes, got {codes.dtype}")
     layer = _static_layer(
         cls, bias=bias, weight_quant_scale=weight_scale,
