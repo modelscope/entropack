@@ -72,3 +72,21 @@ class EntroPackAdamW(torch.optim.Optimizer):
             torch._foreach_addcdiv_(params, means, denom, value=-group["lr"] / bias1)
             bucket["m"], bucket["v"] = self._encode(m), self._encode(v)
         return loss
+
+
+class EntroPackAdamW2bpp(EntroPackAdamW):
+    def __init__(self, *args, **kwargs):
+        kwargs["target_bpp"] = 2.0
+        super().__init__(*args, **kwargs)
+
+
+class EntroPackAdamW4bpp(EntroPackAdamW):
+    def __init__(self, *args, **kwargs):
+        kwargs["target_bpp"] = 4.0
+        super().__init__(*args, **kwargs)
+
+
+class EntroPackAdamW8bpp(EntroPackAdamW):
+    def __init__(self, *args, **kwargs):
+        kwargs["target_bpp"] = 8.0
+        super().__init__(*args, **kwargs)
