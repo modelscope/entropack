@@ -9,9 +9,19 @@ import dataclasses
 
 import torch
 
-from ..compression import CompressedTensor
+from ..compression import CompressedTensor, decompress
 
-__all__ = ["decode_codes", "w8a8_linear"]
+__all__ = ["decode_codes", "w8a8_linear", "traced_decode", "mark_packed_dynamic"]
+
+
+def mark_packed_dynamic(weight):
+    """A compiler hint, inert without torch.compile.
+
+    Only entropy-coded lengths vary per weight; raw sizes follow the logical shape, and slicing its
+    buffers constrains the length anyway. Re-apply after a load or migration replaces the tensor.
+    """
+    if weight.compress_method != "raw":
+        torch._dynamo.mark_dynamic(weight.entropack_quant_state, 0)
 
 
 def _container(blob):
@@ -34,11 +44,8 @@ def decode_codes(blob: torch.Tensor, code_dtype: torch.dtype, shape: list[int],
     # compile its own graph. Custom schemes see just the options they declare.
     options = {"execution_backend": "cuda", "threads_per_block": threads_per_block, "l2_prefetch": l2_prefetch}
     declared = {field.name for field in dataclasses.fields(scheme.config_cls)}
-    restored = scheme.decode(
-        container.buffers, shape=container.shape, dtype=container.encoded_dtype,
-        config=scheme.make_config({name: value for name, value in options.items() if name in declared}),
-    )
-    return restored.to(code_dtype).contiguous()
+    config = scheme.make_config({name: value for name, value in options.items() if name in declared})
+    return decompress(container, config).to(code_dtype).contiguous()
 
 
 @decode_codes.register_fake
@@ -73,3 +80,19 @@ def w8a8_linear(x: torch.Tensor, codes: torch.Tensor, weight_scale: torch.Tensor
 @w8a8_linear.register_fake
 def _(x, codes, weight_scale, bias, convrot_group):
     return x.new_empty((*x.shape[:-1], codes.shape[0]))
+
+def traced_decode(layer, device, dtype):
+    """The stored values in ``dtype``, for a traced call only.
+
+    raw needs no decode: its values are the stored buffer, a plain view. Entropy decoding sits behind
+    an op so the codec's header sync and lazy imports stay out of the graph. Only plain tensors move.
+    """
+    weight = layer._packed_params["weight"]
+    if weight.compress_method == "raw":
+        return weight.buffers["data"].to(device=device, dtype=dtype)
+    config = layer.config
+    return decode_codes(
+        weight.entropack_quant_state.to(device=device), dtype,
+        [layer.out_features, layer.in_features],
+        getattr(config, "threads_per_block", None), getattr(config, "l2_prefetch", True),
+    )
