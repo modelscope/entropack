@@ -8,8 +8,9 @@ from torch.nn import functional as F
 from ..compression import CompressedTensor, compress, decompress
 from ..registry import default_config as _default_config, get_scheme, name_for_config, require_dtype
 from ..schemes import EntroPackLossyConfig, RawConfig
+from .compile_ops import mark_packed_dynamic, traced_decode, traced_w8a8
 from .convrot import build_convrot_matrix, choose_convrot_group, rotate_activation, rotate_weight
-from .utils import capability_of, load_quant_kernels, pad, resolve_device, round_up
+from .utils import capability_of, load_quant_kernels, pad, round_up
 
 _EPS = torch.finfo(torch.float32).eps
 _BACKEND = "cuda"
@@ -45,6 +46,9 @@ class CompressedLinear(torch.nn.Linear):
             self.bias = torch.nn.Parameter(torch.zeros(out_features, dtype=dtype, device=device), requires_grad=False)
         self.config = config
         self._init_dtype = require_dtype(dtype)
+        # Same dict, read as a plain attribute: tensors reached through _parameters are pinned to a
+        # static size, which would compile one graph per weight instead of one per layer shape.
+        self._packed_params = self._parameters
         if config is not None:
             scheme = get_scheme(name_for_config(config))
             if not scheme.supports(self.container_dtype):
@@ -99,6 +103,7 @@ class CompressedLinear(torch.nn.Linear):
         """Initialize the layer with compressed ``weight``."""
         self._check_weight_shape(weight.shape)
         self.weight = torch.nn.Parameter(self._compress_tensor(weight.detach()), requires_grad=False)
+        mark_packed_dynamic(self.weight)
 
     def _check_weight_shape(self, shape) -> None:
         expected = (self.out_features, self.in_features)
@@ -123,10 +128,9 @@ class CompressedLinear(torch.nn.Linear):
         return self.weight
 
     def _reconstruct(self, device: str | torch.device | None = None) -> torch.Tensor:
-        container = self._container()
-        if device is not None and container.device != resolve_device(device):
-            container = container.to(device=device)
-        return decompress(container, self._decode_config)
+        if torch.compiler.is_compiling():
+            return traced_decode(self, device, self._packed_params["weight"].dtype)
+        return decompress(self._container().to(device=device), self._decode_config)
 
     def dequantize(self, device: str | torch.device | None = None) -> torch.Tensor:
         """Reconstruct the dense weight on ``device``, defaulting to the weight's device."""
@@ -188,6 +192,8 @@ class CompressedLinear(torch.nn.Linear):
                     continue
                 moved = fn(buffer)
                 self._buffers[name] = moved if moved.dtype == buffer.dtype else buffer.to(device=moved.device)
+        if isinstance(self.weight, CompressedTensor):
+            mark_packed_dynamic(self.weight)
         return self
 
     def _save_to_state_dict(self, destination: dict, prefix: str, keep_vars: bool) -> None:
@@ -231,6 +237,8 @@ class CompressedLinear(torch.nn.Linear):
         weight = self._parameters.pop("weight")
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
         self._parameters["weight"] = weight
+        if isinstance(weight, CompressedTensor):
+            mark_packed_dynamic(self.weight)
 
 
 class _W8A8LinearFunction(torch.autograd.Function):
@@ -304,16 +312,16 @@ class QuantizedLinear(CompressedLinear):
         codes, scale = self._quantize_rows(source)
         self.weight = torch.nn.Parameter(self._compress_tensor(codes), requires_grad=False)
         self.weight_quant_scale = scale
+        mark_packed_dynamic(self.weight)
 
     def _prepare_weight_source(self, weight: torch.Tensor) -> torch.Tensor:
         return weight
 
     def codes(self, device: str | torch.device | None = None) -> torch.Tensor:
         """Decode the weight codes in ``code_dtype`` for low-precision matrix multiplication."""
-        container = self._container()
-        if device is not None and container.device != resolve_device(device):
-            container = container.to(device=device)
-        return decompress(container, self._decode_config).to(self.code_dtype)
+        if torch.compiler.is_compiling():
+            return traced_decode(self, device, self.code_dtype)
+        return decompress(self._container().to(device=device, dtype=self.code_dtype), self._decode_config)
 
     def _scale(self, device: torch.device) -> torch.Tensor:
         return self.weight_quant_scale.to(device=device, dtype=self.state_buffer_dtypes["weight_quant_scale"])
@@ -365,11 +373,14 @@ class QuantizedLinear(CompressedLinear):
             return _W8A8LinearFunction.apply(x, self)
         return self._forward8(x)
 
-    def _forward8(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward8(self, x: torch.Tensor, codes: torch.Tensor | None = None) -> torch.Tensor:
+        if codes is None and torch.compiler.is_compiling():
+            return traced_w8a8(self, x)
         flat = x.reshape(-1, x.shape[-1])
         flat = self._prepare_activation(flat)
         activation, scale = self._quantize_activation(flat.detach())
-        codes = self.codes(x.device)
+        if codes is None:
+            codes = self.codes(x.device)
         weight_scale = self._scale(codes.device)
         tokens = activation.shape[0]
         rows, outs, cols = self._gemm_shapes(tokens)

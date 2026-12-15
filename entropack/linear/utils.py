@@ -38,11 +38,4 @@ def capability_of(device: torch.device) -> tuple[int, int]:
         _device_capabilities[index] = capability
     return capability
 
-
-def resolve_device(device) -> torch.device:
-    target = torch.device(device)
-    if target.type == "cuda" and target.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return target
-
-__all__ = ["capability_of", "load_quant_kernels", "pad", "resolve_device", "round_up"]
+__all__ = ["capability_of", "load_quant_kernels", "pad", "round_up"]

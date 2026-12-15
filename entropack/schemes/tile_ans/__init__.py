@@ -45,7 +45,7 @@ class TileANSScheme(Scheme):
         lane, lane_device = self.lane_for(buffers.layout, config.execution_backend, gate_dtype=False)
         if lane_device is not None and source != lane_device:
             buffers = TileBuffers._make(value.to(lane_device) for value in buffers)
-        flat = lane.decode(buffers, dtype=dtype, threads_per_block=config.threads_per_block, shape=shape)
+        flat = lane.decode(buffers, dtype=dtype, threads_per_block=config.threads_per_block)
         out = flat.reshape(shape)
         return out if out.device == source else out.to(source)
 
