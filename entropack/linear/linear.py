@@ -7,7 +7,7 @@ from torch.nn import functional as F
 
 from ..compression import CompressedTensor, compress, decompress
 from ..registry import default_config as _default_config, get_scheme, name_for_config, require_dtype
-from ..schemes import EntroPackLossyConfig, RawConfig
+from ..schemes import DFloat11Config, EntroPackLossyConfig, RawConfig
 from ..schemes.config import validate_config
 from . import ops
 from .convrot import build_convrot_matrix, choose_convrot_group, rotate_activation, rotate_weight
@@ -188,7 +188,9 @@ class CompressedLinear(torch.nn.Linear):
         blob = self._packed_params["weight"].entropack_quant_state
         if blob.device != resolve_device(device):
             blob = blob.to(device=device)
-        config = self.config
+        # dfloat11 reads its decode geometry from the packed layout, so its config fields must not
+        # reach the graph: layers that differ only in thread count would each compile their own.
+        config = None if isinstance(self.config, DFloat11Config) else self.config
         return ops.decode_codes(
             blob, dtype, [self.out_features, self.in_features],
             getattr(config, "threads_per_block", None), getattr(config, "l2_prefetch", True),
