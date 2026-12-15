@@ -165,8 +165,8 @@ class CompressedTensor(torch.Tensor):
         """Views into the packed storage holding the stored components and codec metadata."""
         # Only a reconstruction reaches this: parsing the header syncs on the device, so it must not
         # happen inside __tensor_unflatten__. A normally built instance shadows this with its own views.
-        blob = self.entropack_quant_state
-        return _views(blob, *_parse_quant_state(blob))
+        packed = self.entropack_quant_state
+        return _views(packed, *_parse_quant_state(packed))
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(shape={tuple(self.shape)}, dtype={self.dtype}, device={self.device}, scheme={self.compress_method!r})"
