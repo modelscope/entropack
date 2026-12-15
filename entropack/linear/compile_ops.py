@@ -6,13 +6,15 @@ import torch
 
 from ..compression import CompressedTensor, decompress
 
-__all__ = ["decode_codes", "w8a8_linear", "traced_decode", "mark_packed_dynamic"]
+__all__ = ["decode_codes", "w8a8_linear", "traced_decode", "traced_w8a8", "mark_packed_dynamic"]
 
 
 def mark_packed_dynamic(weight):
     """Entropy-coded weights of the same shape can have different packed lengths."""
     if weight.compress_method != "raw":
         torch._dynamo.mark_dynamic(weight.entropack_quant_state, 0)
+    else:
+        torch._dynamo.mark_static(weight.buffers["data"])
 
 
 def _container(packed):
@@ -24,7 +26,7 @@ def _container(packed):
     return container
 
 
-@torch.library.custom_op("entropack::decode_codes", mutates_args=())
+@torch.library.custom_op("entropack::decode_codes", mutates_args=(), tags=(torch.Tag.cudagraph_unsafe,))
 def decode_codes(packed: torch.Tensor, code_dtype: torch.dtype, shape: list[int],
                  threads_per_block: int | None, l2_prefetch: bool) -> torch.Tensor:
     container = _container(packed)
@@ -78,4 +80,13 @@ def traced_decode(layer, device, dtype):
         weight.entropack_quant_state.to(device=device), dtype,
         [layer.out_features, layer.in_features],
         getattr(config, "threads_per_block", None), getattr(config, "l2_prefetch", True),
+    )
+
+
+def traced_w8a8(layer, x):
+    # Subclasses may override codes() with an eager-only decoder.
+    return w8a8_linear(
+        x, traced_decode(layer, x.device, layer.code_dtype),
+        layer._scale(x.device), layer._bias_on(x.device),
+        getattr(layer, "_convrot_group", None) or 0,
     )

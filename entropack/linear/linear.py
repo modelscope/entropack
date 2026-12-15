@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from ..compression import CompressedTensor, compress, decompress
 from ..registry import default_config as _default_config, get_scheme, name_for_config, require_dtype
 from ..schemes import EntroPackLossyConfig, RawConfig
-from .compile_ops import mark_packed_dynamic, traced_decode, w8a8_linear
+from .compile_ops import mark_packed_dynamic, traced_decode, traced_w8a8
 from .convrot import build_convrot_matrix, choose_convrot_group, rotate_activation, rotate_weight
 from .utils import capability_of, load_quant_kernels, pad, round_up
 
@@ -265,7 +265,6 @@ class QuantizedLinear(CompressedLinear):
     code_alignment: ClassVar[int]
     min_tokens: ClassVar[int]
     min_capability: ClassVar[tuple[int, int]]
-    _convrot_group = None
     state_buffer_names = ("weight_quant_scale",)
     state_buffer_dtypes = {"weight_quant_scale": torch.float32}
 
@@ -376,10 +375,7 @@ class QuantizedLinear(CompressedLinear):
 
     def _forward8(self, x: torch.Tensor, codes: torch.Tensor | None = None) -> torch.Tensor:
         if codes is None and torch.compiler.is_compiling():
-            return w8a8_linear(
-                x, self.codes(x.device), self._scale(x.device), self._bias_on(x.device),
-                self._convrot_group or 0,
-            )
+            return traced_w8a8(self, x)
         flat = x.reshape(-1, x.shape[-1])
         flat = self._prepare_activation(flat)
         activation, scale = self._quantize_activation(flat.detach())
