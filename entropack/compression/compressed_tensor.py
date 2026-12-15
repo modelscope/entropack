@@ -163,8 +163,8 @@ class CompressedTensor(torch.Tensor):
     @cached_property
     def buffers(self) -> dict[str, torch.Tensor]:
         """Views into the packed storage holding the stored components and codec metadata."""
-        # A reconstruction has no parsed layout; reading the header here keeps that off the trace,
-        # while a normally built instance already shadows this with its own views.
+        # Only a reconstruction reaches this: parsing the header syncs on the device, so it must not
+        # happen inside __tensor_unflatten__. A normally built instance shadows this with its own views.
         blob = self.entropack_quant_state
         return _views(blob, *_parse_quant_state(blob))
 
